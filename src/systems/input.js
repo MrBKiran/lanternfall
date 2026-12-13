@@ -1,140 +1,270 @@
-// Keyboard, mouse (pointer lock, or drag-to-look when the frame refuses it)
-// and touch (left-thumb stick, right-thumb look, on-screen buttons).
-const KEY_ACTIONS = {
-  Space: 'jump', KeyE: 'interact', KeyF: 'interact', KeyQ: 'potion', Digit1: 'opt1', Digit2: 'opt2',
-  Digit3: 'opt3', Digit4: 'opt4', Digit5: 'opt5', KeyM: 'map', Tab: 'map', Escape: 'pause', KeyP: 'pause',
-  KeyJ: 'attack', KeyK: 'attack', Enter: 'confirm',
+// Keyboard, mouse and touch, mapped to game actions. The mouse steers the
+// camera through pointer lock; if the browser refuses the lock, dragging
+// steers instead and a quick click still attacks. On touch screens a stick,
+// look pad and buttons are drawn over the game.
+
+export const BINDINGS = {
+  forward: ['KeyW', 'ArrowUp'], back: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'],
+  jump: ['Space'], dash: ['ShiftLeft', 'ShiftRight'], walk: ['ControlLeft', 'ControlRight'],
+  attack: ['Mouse0'], skill: ['KeyE'], burst: ['KeyQ'], interact: ['KeyF'], lock: ['Mouse1', 'KeyR'], quick: ['KeyZ'],
+  party1: ['Digit1'], party2: ['Digit2'], party3: ['Digit3'], party4: ['Digit4'],
+  spell: ['KeyX'], spellNext: ['KeyV'], gadget: ['KeyG'], paths: ['KeyP'],
+  map: ['KeyM'], bag: ['KeyB', 'KeyI'], quests: ['KeyJ'], party: ['KeyC'], codex: ['KeyK'], pause: ['Escape'], lantern: ['KeyL'],
 };
 
 export class Input {
   constructor(canvas) {
     this.canvas = canvas;
-    this.keys = new Set();
+    this.held = new Set();
     this.pressed = new Set();
-    this.lookDX = 0;
-    this.lookDY = 0;
-    this.zoom = 0;
-    this.moveX = 0;
-    this.moveY = 0;
-    this.sprint = false;
+    this.released = new Set();
+    this.move = { x: 0, y: 0 };
+    this.look = { x: 0, y: 0 };
+    this.wheel = 0;
+    this.sens = 1;
+    this.invertY = false;
     this.locked = false;
-    this.drag = null;
-    this.stick = null;
-    this.look = null;
-    this.touchSprint = false;
-    this.onLockChange = null;
+    this.lockWanted = false;
+    this.lockFailed = 0;
+    this.enabled = true;
+    this.onUnlock = null;
+    this._selfUnlock = false;
+    this._drag = null;
+    this.touch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+    this.touchMove = { x: 0, y: 0 };
+    this.lastEscape = 0;
 
-    window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement) return;
-      this.keys.add(e.code);
-      const a = KEY_ACTIONS[e.code];
-      if (a && !e.repeat) this.pressed.add(a);
-      if (['Space', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+    addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.code === 'Tab' || e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+      if (e.code === 'Escape') this.lastEscape = performance.now();
+      if (!e.repeat) this.pressed.add(e.code);
+      this.held.add(e.code);
     });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => this.keys.clear());
+    addEventListener('keyup', (e) => {
+      this.held.delete(e.code);
+      this.released.add(e.code);
+    });
+    addEventListener('blur', () => this.held.clear());
 
-    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('mousedown', (e) => {
+      const code = `Mouse${e.button}`;
+      if (e.button === 1) e.preventDefault();
+      if (this.lockWanted && !this.locked && e.button === 0) {
+        this.requestLock();
+        this._drag = { x: e.clientX, y: e.clientY, moved: 0, code };
+        return;
+      }
+      if (!this.locked && e.button === 0) {
+        this._drag = { x: e.clientX, y: e.clientY, moved: 0, code };
+        return;
+      }
+      this.pressed.add(code);
+      this.held.add(code);
+    });
+    addEventListener('mouseup', (e) => {
+      const code = `Mouse${e.button}`;
+      if (this._drag && this._drag.code === code) {
+        // A short click without dragging is still an attack.
+        if (this._drag.moved < 6 && !this.locked) this._click = 1;
+        this._drag = null;
+      }
+      if (this.held.has(code)) this.released.add(code);
+      this.held.delete(code);
+    });
+    addEventListener('mousemove', (e) => {
+      if (this.locked) {
+        this.look.x += e.movementX;
+        this.look.y += e.movementY;
+      } else if (this._drag) {
+        const dx = e.clientX - this._drag.x, dy = e.clientY - this._drag.y;
+        this._drag.moved += Math.abs(dx) + Math.abs(dy);
+        this._drag.x = e.clientX;
+        this._drag.y = e.clientY;
+        if (this._drag.moved > 6) {
+          this.look.x += dx * 1.4;
+          this.look.y += dy * 1.4;
+        }
+      }
+    });
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
-      this.zoom += Math.sign(e.deltaY);
+      this.wheel += Math.sign(e.deltaY);
     }, { passive: false });
-    canvas.addEventListener('pointerdown', (e) => this.down(e));
-    window.addEventListener('pointermove', (e) => this.move(e));
-    window.addEventListener('pointerup', (e) => this.up(e));
-    window.addEventListener('pointercancel', (e) => this.up(e));
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     document.addEventListener('pointerlockchange', () => {
+      const was = this.locked;
       this.locked = document.pointerLockElement === canvas;
-      if (this.onLockChange) this.onLockChange(this.locked);
+      if (was && !this.locked) {
+        this.held.clear();
+        if (!this._selfUnlock && this.onUnlock) this.onUnlock();
+        this._selfUnlock = false;
+      }
     });
+    document.addEventListener('pointerlockerror', () => {
+      this.lockFailed++;
+    });
+    if (this.touch) this._buildTouch();
   }
 
   requestLock() {
-    if (this.locked || !this.canvas.requestPointerLock) return;
+    if (this.touch || this.locked) return;
     try {
-      const r = this.canvas.requestPointerLock();
-      if (r && r.catch) r.catch(() => {});
+      const p = this.canvas.requestPointerLock({ unadjustedMovement: false });
+      if (p && p.catch) p.catch(() => this.lockFailed++);
     } catch {
-      /* the frame does not allow pointer lock: drag to look instead */
+      this.lockFailed++;
     }
   }
 
+  // Frees the cursor for a menu (without treating it as the player pressing Esc).
   releaseLock() {
-    if (this.locked && document.exitPointerLock) document.exitPointerLock();
+    if (!this.locked) return;
+    this._selfUnlock = true;
+    document.exitPointerLock();
   }
 
-  down(e) {
-    if (e.pointerType === 'touch') {
-      if (e.clientX < window.innerWidth * 0.45 && !this.stick) this.stick = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, dy: 0 };
-      else if (!this.look) this.look = { id: e.pointerId, x: e.clientX, y: e.clientY };
-      return;
-    }
-    if (this.locked) {
-      if (e.button === 0) this.pressed.add('attack');
-      return;
-    }
-    this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: 0, button: e.button };
+  setGameplay(on) {
+    this.lockWanted = on && !this.touch;
+    if (!on) this.releaseLock();
+    if (this.touchRoot) this.touchRoot.classList.toggle('hidden', !on);
   }
 
-  move(e) {
-    if (this.locked && e.pointerType === 'mouse') {
-      this.lookDX += e.movementX || 0;
-      this.lookDY += e.movementY || 0;
-      return;
-    }
-    if (this.stick && e.pointerId === this.stick.id) {
-      this.stick.dx = e.clientX - this.stick.x;
-      this.stick.dy = e.clientY - this.stick.y;
-      if (this.onStick) this.onStick(this.stick);
-      return;
-    }
-    const d = this.look && e.pointerId === this.look.id ? this.look : this.drag && e.pointerId === this.drag.id ? this.drag : null;
-    if (!d) return;
-    const dx = e.clientX - d.x, dy = e.clientY - d.y;
-    const k = e.pointerType === 'touch' ? 1.6 : 1;
-    this.lookDX += dx * k;
-    this.lookDY += dy * k;
-    d.x = e.clientX;
-    d.y = e.clientY;
-    if (d.moved !== undefined) d.moved += Math.abs(dx) + Math.abs(dy);
+  _codes(action) {
+    return BINDINGS[action] || [action];
   }
-
-  up(e) {
-    if (this.stick && e.pointerId === this.stick.id) {
-      this.stick = null;
-      if (this.onStick) this.onStick(null);
-    }
-    if (this.look && e.pointerId === this.look.id) this.look = null;
-    if (this.drag && e.pointerId === this.drag.id) {
-      if (this.drag.moved < 6 && this.drag.button === 0) this.pressed.add('attack');
-      this.drag = null;
-    }
-  }
-
-  frame() {
-    const k = this.keys;
-    let x = (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0);
-    let y = (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) - (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0);
-    if (this.stick) {
-      const r = 55;
-      x = Math.max(-1, Math.min(1, this.stick.dx / r));
-      y = Math.max(-1, Math.min(1, -this.stick.dy / r));
-    }
-    this.moveX = x;
-    this.moveY = y;
-    this.sprint = k.has('ShiftLeft') || k.has('ShiftRight') || this.touchSprint;
-  }
-
-  consume(a) {
-    if (this.pressed.has(a)) {
-      this.pressed.delete(a);
-      return true;
-    }
+  down(action) {
+    for (const c of this._codes(action)) if (this.pressed.has(c)) return true;
+    if (action === 'attack' && this._click) return true;
     return false;
+  }
+  isHeld(action) {
+    for (const c of this._codes(action)) if (this.held.has(c)) return true;
+    return false;
+  }
+  up(action) {
+    for (const c of this._codes(action)) if (this.released.has(c)) return true;
+    if (action === 'attack' && this._click) return true;
+    return false;
+  }
+  consume(action) {
+    for (const c of this._codes(action)) this.pressed.delete(c);
+    if (action === 'attack') this._click = 0;
+  }
+
+  // Call once per frame before reading move/look.
+  frame() {
+    let x = 0, y = 0;
+    if (this.isHeld('forward')) y += 1;
+    if (this.isHeld('back')) y -= 1;
+    if (this.isHeld('right')) x += 1;
+    if (this.isHeld('left')) x -= 1;
+    x += this.touchMove.x;
+    y += this.touchMove.y;
+    const l = Math.hypot(x, y);
+    if (l > 1) {
+      x /= l;
+      y /= l;
+    }
+    this.move.x = x;
+    this.move.y = y;
   }
 
   endFrame() {
     this.pressed.clear();
-    this.lookDX = this.lookDY = this.zoom = 0;
+    this.released.clear();
+    this.look.x = this.look.y = 0;
+    this.wheel = 0;
+    this._click = 0;
+  }
+
+  // ---- touch controls -----------------------------------------------------------------
+  _buildTouch() {
+    const root = document.createElement('div');
+    root.id = 'touch';
+    root.className = 'touch hidden';
+    root.innerHTML = `
+      <div class="t-stick" id="tStick"><i></i></div>
+      <div class="t-look" id="tLook"></div>
+      <div class="t-btns">
+        <button type="button" data-a="attack" class="t-big">⚔</button>
+        <button type="button" data-a="jump">⤒</button>
+        <button type="button" data-a="dash">»</button>
+        <button type="button" data-a="skill">E</button>
+        <button type="button" data-a="burst">Q</button>
+        <button type="button" data-a="interact">F</button>
+      </div>
+      <div class="t-top">
+        <button type="button" data-a="map">Map</button>
+        <button type="button" data-a="bag">Bag</button>
+        <button type="button" data-a="party">Party</button>
+        <button type="button" data-a="pause">☰</button>
+      </div>`;
+    document.body.appendChild(root);
+    this.touchRoot = root;
+    const stick = root.querySelector('#tStick'), knob = stick.querySelector('i');
+    let sid = null, sx = 0, sy = 0;
+    stick.addEventListener('pointerdown', (e) => {
+      sid = e.pointerId;
+      sx = e.clientX;
+      sy = e.clientY;
+      stick.setPointerCapture(sid);
+    });
+    stick.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== sid) return;
+      let dx = e.clientX - sx, dy = e.clientY - sy;
+      const l = Math.hypot(dx, dy), m = 46;
+      if (l > m) {
+        dx = (dx / l) * m;
+        dy = (dy / l) * m;
+      }
+      knob.style.transform = `translate(${dx}px, ${dy}px)`;
+      this.touchMove.x = dx / m;
+      this.touchMove.y = -dy / m;
+      // Pushing the stick to the rim runs; a gentle push walks.
+      if (l > m * 1.6) this.held.add('TouchSprint');
+      else this.held.delete('TouchSprint');
+    });
+    const endStick = (e) => {
+      if (e.pointerId !== sid) return;
+      sid = null;
+      knob.style.transform = '';
+      this.touchMove.x = this.touchMove.y = 0;
+      this.held.delete('TouchSprint');
+    };
+    stick.addEventListener('pointerup', endStick);
+    stick.addEventListener('pointercancel', endStick);
+    const look = root.querySelector('#tLook');
+    let lid = null, lx = 0, ly = 0;
+    look.addEventListener('pointerdown', (e) => {
+      lid = e.pointerId;
+      lx = e.clientX;
+      ly = e.clientY;
+      look.setPointerCapture(lid);
+    });
+    look.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== lid) return;
+      this.look.x += (e.clientX - lx) * 2.2;
+      this.look.y += (e.clientY - ly) * 2.2;
+      lx = e.clientX;
+      ly = e.clientY;
+    });
+    look.addEventListener('pointerup', () => (lid = null));
+    for (const b of root.querySelectorAll('button[data-a]')) {
+      const code = `Touch_${b.dataset.a}`;
+      BINDINGS[b.dataset.a] = [...new Set([...(BINDINGS[b.dataset.a] || []), code])];
+      b.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        this.pressed.add(code);
+        this.held.add(code);
+      });
+      const up = () => {
+        if (this.held.has(code)) this.released.add(code);
+        this.held.delete(code);
+      };
+      b.addEventListener('pointerup', up);
+      b.addEventListener('pointercancel', up);
+      b.addEventListener('pointerleave', up);
+    }
   }
 }
